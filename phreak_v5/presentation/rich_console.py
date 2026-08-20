@@ -858,12 +858,187 @@ def run(cmd, action="exec", shell=False, timeout=None, show_spinner=False, spinn
 # ---------- MTK bypass ----------
 def mtk_probe():
     print("Attempting BROM handshake (mtkclient)…")
-    run(f"{MTK} print","mtk_print",shell=True)
+    run(f"{MTK} gettargetconfig","mtk_probe",shell=True)
 
 def mtk_write_single():
     part=input("Partition name: ").strip()
     img =input("Image path: ").strip()
     run(f"{MTK} wl {part} {shlex.quote(img)}","mtk_write",shell=True)
+
+
+def brom_detector():
+    """Interactive BROM mode detector with live Rich UI.
+
+    Displays step-by-step instructions, monitors USB events in real time,
+    and runs mtkclient probes automatically when a device is detected.
+    """
+    import subprocess, threading, queue, select, termios, tty
+
+    MTK_VENV = str(Path.home() / "Apps" / "mtkclient" / ".venv" / "bin" / "python")
+    MTK_SCRIPT = str(Path.home() / "Apps" / "mtkclient" / "mtk.py")
+    MTK_DIR = str(Path.home() / "Apps" / "mtkclient")
+
+    combos = [
+        "Hold [bold]Vol+ and Vol-[/bold] together, then plug in USB",
+        "Hold [bold]Vol- and Power[/bold] together, then plug in USB",
+        "Hold [bold]Vol+ and Power[/bold] together, then plug in USB",
+        "Hold [bold]all three buttons[/bold] (Vol+ / Vol- / Power), then plug in USB",
+        "Don't hold any buttons — just plug in USB ([dim]preloader mode[/dim])",
+    ]
+
+    log_lines: list[str] = []
+    status = "[yellow]Waiting — power off your phone first[/yellow]"
+    detected = False
+    combo_idx = 0
+    stop_event = threading.Event()
+    result_queue: queue.Queue = queue.Queue()
+    old_settings = None
+
+    def init_stdin():
+        nonlocal old_settings
+        try:
+            old_settings = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin.fileno())
+        except Exception:
+            pass
+
+    def restore_stdin():
+        nonlocal old_settings
+        if old_settings:
+            try:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
+            except Exception:
+                pass
+
+    def clear_dmesg():
+        try:
+            subprocess.run(
+                ["sudo", "-S", "dmesg", "-C"],
+                input="water\n", capture_output=True, timeout=5,
+            )
+        except Exception:
+            pass
+
+    def check_dmesg_recent():
+        try:
+            proc = subprocess.run(
+                ["sudo", "-S", "dmesg"],
+                input="water\n", capture_output=True, text=True, timeout=5,
+            )
+            return proc.stdout
+        except Exception:
+            return ""
+
+    def run_mtkclient(action="gettargetconfig"):
+        try:
+            proc = subprocess.run(
+                [MTK_VENV, MTK_SCRIPT, action],
+                capture_output=True, text=True, timeout=90,
+                cwd=MTK_DIR,
+            )
+            result_queue.put(("output", proc.stdout + proc.stderr))
+        except subprocess.TimeoutExpired:
+            result_queue.put(("output", "[dim]Timeout — device did not respond in time[/dim]"))
+        except Exception as e:
+            result_queue.put(("output", f"[red]Error: {e}[/red]"))
+
+    def build_panel():
+        t = Table.grid(padding=(0, 2))
+        t.add_column(style="bold cyan", width=22)
+        t.add_column()
+        t.add_row("Status:", status)
+        t.add_row("Try combo:", combos[combo_idx % len(combos)])
+        t.add_row("Tip:", "[dim]Unplug and replug USB for each new combo[/dim]")
+
+        lines = Table(box=None, show_header=False, padding=(0, 1))
+        lines.add_column(style="dim", width=3)
+        lines.add_column()
+        tail = log_lines[-8:] if len(log_lines) > 8 else log_lines
+        for line in tail:
+            lines.add_row("›", line)
+
+        parts = [Panel(t, title="[bold magenta]MTK BROM Detector[/bold magenta]", border_style="magenta")]
+        if tail:
+            parts.append(Panel(lines, title="Output", border_style="dim"))
+        parts.append(Panel(
+            "[bold green]1[/bold green] Try next combo  "
+            "[bold green]r[/bold green] Run probe  "
+            "[bold green]e[/bold green] Erase FRP  "
+            "[bold green]q[/bold green] Quit",
+            border_style="cyan",
+        ))
+        return Group(*parts)
+
+    from rich.console import Group
+
+    init_stdin()
+    clear_dmesg()
+
+    try:
+        with Live(build_panel(), console=console, refresh_per_second=4, screen=True) as live:
+            while not stop_event.is_set():
+                # Check for mtkclient results
+                while not result_queue.empty():
+                    _kind, data = result_queue.get_nowait()
+                    for line in data.strip().splitlines()[-12:]:
+                        if "Handshake failed" in line:
+                            log_lines.append("[yellow]Handshake failed — try another combo[/yellow]")
+                        elif "PreLoader VCOM" in line or "Waiting for PreLoader" in line:
+                            log_lines.append("[dim]Preloader VCOM detected, waiting...[/dim]")
+                        elif "Status:" in line and "LIB" in line:
+                            log_lines.append(f"[yellow]{line.strip()}[/yellow]")
+                        elif line.strip():
+                            log_lines.append(line.strip())
+                    detected = True
+                    status = "[green]Device detected — check output below[/green]"
+                    live.update(build_panel())
+
+                # Poll dmesg for new USB events
+                dm = check_dmesg_recent()
+                if "new full-speed USB device" in dm or "new high-speed USB device" in dm:
+                    if not detected:
+                        log_lines.append("[green]USB device detected![/green]")
+                        status = "[green]Device on USB — running probe...[/green]"
+                        live.update(build_panel())
+                        threading.Thread(
+                            target=run_mtkclient, args=("gettargetconfig",), daemon=True
+                        ).start()
+                elif "error -71" in dm:
+                    log_lines.append("[yellow]USB error -71 — try a different cable or port[/yellow]")
+                    status = "[yellow]USB protocol error detected[/yellow]"
+                    live.update(build_panel())
+
+                # Non-blocking keyboard input
+                if select.select([sys.stdin], [], [], 0.3)[0]:
+                    ch = sys.stdin.read(1).strip().lower()
+                    if ch == "q":
+                        stop_event.set()
+                    elif ch == "1":
+                        combo_idx = (combo_idx + 1) % len(combos)
+                        log_lines.append(f"Switched to combo {combo_idx + 1}")
+                        status = "[yellow]Unplug phone, hold the new combo, then plug in USB[/yellow]"
+                        detected = False
+                        clear_dmesg()
+                        live.update(build_panel())
+                    elif ch == "r":
+                        log_lines.append("[cyan]Running mtkclient probe...[/cyan]")
+                        status = "[cyan]Probing for BROM handshake...[/cyan]"
+                        live.update(build_panel())
+                        threading.Thread(
+                            target=run_mtkclient, args=("gettargetconfig",), daemon=True
+                        ).start()
+                    elif ch == "e":
+                        log_lines.append("[cyan]Running mtk e frp...[/cyan]")
+                        status = "[cyan]Attempting FRP erase via BROM...[/cyan]"
+                        live.update(build_panel())
+                        threading.Thread(
+                            target=run_mtkclient, args=("e frp",), daemon=True
+                        ).start()
+
+                live.update(build_panel())
+    finally:
+        restore_stdin()
+
 
 # ---------- Hack Arsenal ----------
 def hack_vbmeta(): patch_vbmeta_menu()
@@ -1405,8 +1580,9 @@ def menu_mtk():
     first_render = True
     while True:
         opts = [
+            ("BROM Detector (interactive)", "Live USB monitor — walks you through key combos."),
             ("Preflight (drivers/checks)", "Check adb/fastboot/avbtool/mtk and USB state."),
-            ("Probe BROM (mtkclient print)", "Confirm BootROM handshake (bypass .auth)."),
+            ("Probe BROM (mtkclient gettargetconfig)", "Confirm BootROM handshake (bypass .auth)."),
             ("Write single partition (mtk wl)", "Bypass write boot/recovery/super/vbmeta."),
             ("Back", "Return to main menu."),
         ]
@@ -1418,10 +1594,11 @@ def menu_mtk():
         )
         first_render = False
         c = input("Select: ").strip().lower()
-        if   c == "1": mtk_probe()
-        elif c == "2": mtk_write_single()
-        elif c == "3": break
-        elif c == "4": break
+        if   c == "1": brom_detector()
+        elif c == "2": preflight()
+        elif c == "3": mtk_probe()
+        elif c == "4": mtk_write_single()
+        elif c == "5": break
 
 class HiddenMenu:
     def __init__(self, hotkey_module=None):
