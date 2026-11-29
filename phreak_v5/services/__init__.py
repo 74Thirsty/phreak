@@ -26,6 +26,7 @@ from .function_registry import (
 from .ml import MLDiagnostics
 from .motorola_enterprise import EnrollmentPayload, MotorolaEnterpriseManager
 from .plugins import PluginRuntime
+from .samsung_knox import KnoxMethod, KnoxResult, KnoxStatus, KGState, SamsungKnoxService
 from .unlock import UnlockCodeBreakdown, generate_unlock_code, normalize_imei
 
 __all__ = [
@@ -41,6 +42,11 @@ __all__ = [
     "ForensicFunctionRegistry",
     "ForensicLedger",
     "ForensicLedgerEntry",
+    "KnoxMethod",
+    "KnoxResult",
+    "KnoxStatus",
+    "KGState",
+    "SamsungKnoxService",
     "MLDiagnostics",
     "EnrollmentPayload",
     "MotorolaEnterpriseManager",

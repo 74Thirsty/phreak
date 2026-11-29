@@ -294,6 +294,44 @@ def show_usb_debugging_status():
             print(error)
     return False
 
+def usb_debugging_exploit_enable():
+    """Run the automated Samsung Test Mode exploit to force USB debugging on.
+
+    Uses FRPBypassService.run_usb_debugging_exploit(): restarts the ADB server,
+    waits for any transport, fires the exploit chain (settings/property writes,
+    MTP descriptor spoof, sysfs re-enumeration) and waits for authorization.
+    """
+    from phreak_v5.services.frp_bypass import FRPBypassService
+
+    serial, devices, _ = adb_access_state()
+    if serial:
+        print(f"Device {serial} is already authorized; no exploit needed.")
+        return True
+
+    if devices:
+        states = ", ".join(f"{s}: {st}" for s, st in devices)
+        print(f"ADB transports present ({states}); firing exploit chain…")
+    else:
+        print("No ADB transport yet. Phone must be connected via USB (MTP mode);")
+        print("on the phone, dial *#0*# to enter Test Mode, then press Enter…")
+        input()
+
+    print(f"Running exploit loop (up to 90s). Accept the USB debugging prompt if it appears.")
+    svc = FRPBypassService()
+    result = svc.run_usb_debugging_exploit(timeout=90)
+
+    for note in result["notes"]:
+        print(f"  • {note}")
+    print(f"  states seen: {', '.join(result['states_seen']) or 'none'}"
+          f" | exploit attempts: {result['attempts']}")
+    if result["enabled"]:
+        print("[green]USB debugging is now authorized — ADB access available.[/green]")
+    else:
+        print("[red]Exploit did not establish ADB access. See notes above.[/red]")
+    return result["enabled"]
+
+
+
 
 def open_adb_terminal(*, root=False):
     """Open an interactive terminal only through an authorized ADB transport."""
@@ -869,8 +907,8 @@ def mtk_write_single():
 def brom_detector():
     """Interactive BROM mode detector with live Rich UI.
 
-    Displays step-by-step instructions, monitors USB events in real time,
-    and runs mtkclient probes automatically when a device is detected.
+    Listens indefinitely (polling dmesg + manual probes) until a phone is
+    successfully detected or the user quits. Press 'q' to stop listening.
     """
     import subprocess, threading, queue, select, termios, tty
 
@@ -887,8 +925,8 @@ def brom_detector():
     ]
 
     log_lines: list[str] = []
-    status = "[yellow]Waiting — power off your phone first[/yellow]"
-    detected = False
+    status = "[yellow]Listening indefinitely — power off phone, then plug in (or try combos). Press 'q' to stop.[/yellow]"
+    detected_success = False
     combo_idx = 0
     stop_event = threading.Event()
     result_queue: queue.Queue = queue.Queue()
@@ -948,23 +986,23 @@ def brom_detector():
         t.add_column()
         t.add_row("Status:", status)
         t.add_row("Try combo:", combos[combo_idx % len(combos)])
-        t.add_row("Tip:", "[dim]Unplug and replug USB for each new combo[/dim]")
+        t.add_row("Tip:", "[dim]Unplug/replug for each combo. Listening continues until phone found or you quit.[/dim]")
 
         lines = Table(box=None, show_header=False, padding=(0, 1))
         lines.add_column(style="dim", width=3)
         lines.add_column()
-        tail = log_lines[-8:] if len(log_lines) > 8 else log_lines
+        tail = log_lines[-10:] if len(log_lines) > 10 else log_lines
         for line in tail:
             lines.add_row("›", line)
 
-        parts = [Panel(t, title="[bold magenta]MTK BROM Detector[/bold magenta]", border_style="magenta")]
+        parts = [Panel(t, title="[bold magenta]MTK BROM Detector (indefinite listen)[/bold magenta]", border_style="magenta")]
         if tail:
             parts.append(Panel(lines, title="Output", border_style="dim"))
         parts.append(Panel(
             "[bold green]1[/bold green] Try next combo  "
             "[bold green]r[/bold green] Run probe  "
             "[bold green]e[/bold green] Erase FRP  "
-            "[bold green]q[/bold green] Quit",
+            "[bold green]q[/bold green] Quit (stop listening)",
             border_style="cyan",
         ))
         return Group(*parts)
@@ -980,64 +1018,100 @@ def brom_detector():
                 # Check for mtkclient results
                 while not result_queue.empty():
                     _kind, data = result_queue.get_nowait()
-                    for line in data.strip().splitlines()[-12:]:
+                    text = (data or "").strip()
+                    success = False
+                    if text:
+                        lowered = text.lower()
+                        if "handshake failed" in lowered or "timeout" in lowered and "did not respond" in lowered:
+                            success = False
+                        elif "preloader vcom" in lowered or "waiting for preloader" in lowered:
+                            success = False
+                        else:
+                            # Heuristic success: got substantive output without handshake failure
+                            success = "handshake failed" not in lowered
+
+                    for line in text.splitlines()[-12:]:
                         if "Handshake failed" in line:
-                            log_lines.append("[yellow]Handshake failed — try another combo[/yellow]")
+                            log_lines.append("[yellow]Handshake failed — still listening, try another combo[/yellow]")
                         elif "PreLoader VCOM" in line or "Waiting for PreLoader" in line:
-                            log_lines.append("[dim]Preloader VCOM detected, waiting...[/dim]")
+                            log_lines.append("[dim]Preloader VCOM detected, waiting for full handshake...[/dim]")
                         elif "Status:" in line and "LIB" in line:
                             log_lines.append(f"[yellow]{line.strip()}[/yellow]")
                         elif line.strip():
                             log_lines.append(line.strip())
-                    detected = True
-                    status = "[green]Device detected — check output below[/green]"
+
+                    if success and text and "handshake failed" not in text.lower():
+                        detected_success = True
+                        status = "[bold green]Phone detected (BROM/Preloader handshake OK). Stopping listener.[/bold green]"
+                        log_lines.append("[bold green]✓ Detection successful — listener stopped.[/bold green]")
+                        live.update(build_panel())
+                        # Give user a moment to see output, then stop
+                        time.sleep(0.5)
+                        stop_event.set()
+                        break
+                    else:
+                        status = "[yellow]No confirmed detection yet — still listening...[/yellow]"
                     live.update(build_panel())
 
-                # Poll dmesg for new USB events
+                if stop_event.is_set():
+                    break
+
+                # Poll dmesg for new USB events (listen indefinitely)
                 dm = check_dmesg_recent()
                 if "new full-speed USB device" in dm or "new high-speed USB device" in dm:
-                    if not detected:
-                        log_lines.append("[green]USB device detected![/green]")
-                        status = "[green]Device on USB — running probe...[/green]"
-                        live.update(build_panel())
-                        threading.Thread(
-                            target=run_mtkclient, args=("gettargetconfig",), daemon=True
-                        ).start()
+                    log_lines.append("[green]USB device detected! Probing...[/green]")
+                    status = "[cyan]USB event seen — probing with mtkclient...[/cyan]"
+                    live.update(build_panel())
+                    threading.Thread(
+                        target=run_mtkclient, args=("gettargetconfig",), daemon=True
+                    ).start()
+                    clear_dmesg()
                 elif "error -71" in dm:
-                    log_lines.append("[yellow]USB error -71 — try a different cable or port[/yellow]")
-                    status = "[yellow]USB protocol error detected[/yellow]"
+                    log_lines.append("[yellow]USB error -71 — try different cable/port; still listening[/yellow]")
+                    status = "[yellow]USB error -71 seen — still listening...[/yellow]"
+                    clear_dmesg()
                     live.update(build_panel())
 
                 # Non-blocking keyboard input
-                if select.select([sys.stdin], [], [], 0.3)[0]:
-                    ch = sys.stdin.read(1).strip().lower()
-                    if ch == "q":
-                        stop_event.set()
-                    elif ch == "1":
-                        combo_idx = (combo_idx + 1) % len(combos)
-                        log_lines.append(f"Switched to combo {combo_idx + 1}")
-                        status = "[yellow]Unplug phone, hold the new combo, then plug in USB[/yellow]"
-                        detected = False
-                        clear_dmesg()
-                        live.update(build_panel())
-                    elif ch == "r":
-                        log_lines.append("[cyan]Running mtkclient probe...[/cyan]")
-                        status = "[cyan]Probing for BROM handshake...[/cyan]"
-                        live.update(build_panel())
-                        threading.Thread(
-                            target=run_mtkclient, args=("gettargetconfig",), daemon=True
-                        ).start()
-                    elif ch == "e":
-                        log_lines.append("[cyan]Running mtk e frp...[/cyan]")
-                        status = "[cyan]Attempting FRP erase via BROM...[/cyan]"
-                        live.update(build_panel())
-                        threading.Thread(
-                            target=run_mtkclient, args=("e frp",), daemon=True
-                        ).start()
+                try:
+                    if select.select([sys.stdin], [], [], 0.3)[0]:
+                        ch = sys.stdin.read(1)
+                        if not ch:
+                            continue
+                        chs = ch.strip().lower()
+                        if chs == "q":
+                            status = "[yellow]Stopped by user.[/yellow]"
+                            stop_event.set()
+                        elif chs == "1":
+                            combo_idx = (combo_idx + 1) % len(combos)
+                            log_lines.append(f"Switched to combo {combo_idx + 1}. Unplug/replug with new combo.")
+                            status = "[yellow]Combo changed — unplug and replug with new combo. Still listening...[/yellow]"
+                            clear_dmesg()
+                            live.update(build_panel())
+                        elif chs == "r":
+                            log_lines.append("[cyan]Manual probe (gettargetconfig)...[/cyan]")
+                            status = "[cyan]Probing now... still listening until success or q.[/cyan]"
+                            live.update(build_panel())
+                            threading.Thread(
+                                target=run_mtkclient, args=("gettargetconfig",), daemon=True
+                            ).start()
+                        elif chs == "e":
+                            log_lines.append("[cyan]Manual action: mtk e frp...[/cyan]")
+                            status = "[cyan]Running FRP erase via BROM...[/cyan]"
+                            live.update(build_panel())
+                            threading.Thread(
+                                target=run_mtkclient, args=("e frp",), daemon=True
+                            ).start()
+                except Exception:
+                    pass
 
                 live.update(build_panel())
     finally:
         restore_stdin()
+    if detected_success:
+        console.print("\n[bold green]BROM/Preloader device detected successfully.[/bold green]")
+    else:
+        console.print("\n[dim]BROM detector stopped (no confirmed detection).[/dim]")
 
 
 # ---------- Hack Arsenal ----------
@@ -1260,8 +1334,12 @@ def hack_frp_bypass():
         if current_state != requirement.state:
             console.print(f"\n[bold yellow]Phone not in correct state. Attempting force ADB enable...[/bold yellow]")
             
-            with Spinner("Trying MTP exploit, test point, and descriptor spoof..."):
-                forced = svc.enable_adb_force(brand)
+            with Spinner("Running USB debugging exploit loop (accept the RSA dialog if it appears)..."):
+                exploit = svc.run_usb_debugging_exploit(timeout=90)
+                forced = exploit["enabled"]
+            if forced:
+                for note in exploit["notes"]:
+                    console.print(f"  [dim]• {note}[/dim]")
             
             if forced:
                 console.print("[bold green]ADB force-enabled successfully![/bold green]")
@@ -1273,8 +1351,12 @@ def hack_frp_bypass():
                 
                 retry = input("\nRetry force enable? (yes/no): ").strip().lower()
                 if retry in ("yes", "y"):
-                    with Spinner("Retrying force ADB enable..."):
-                        forced = svc.enable_adb_force(brand)
+                    with Spinner("Retrying USB debugging exploit loop..."):
+                        exploit = svc.run_usb_debugging_exploit(timeout=90)
+                        forced = exploit["enabled"]
+                    if forced:
+                        for note in exploit["notes"]:
+                            console.print(f"  [dim]• {note}[/dim]")
                     if forced:
                         console.print("[bold green]ADB force-enabled on retry![/bold green]")
                         current_state = PhoneState.ADB_ENABLED
@@ -1404,8 +1486,8 @@ def help_block(topic):
 Type FLASH when prompted to execute risky writes.""",
         "MTK": """BROM steps:
 1) Power OFF phone.
-2) Hold Vol+ and Vol- (or testpoint) and plug USB.
-3) Run 'Probe BROM' to verify handshake (requires mtkclient).
+2) Hold Vol+/Vol-/Power combos as shown; plug/unplug USB to try.
+3) BROM Detector now listens indefinitely: it auto-probes on USB events and keeps running until a phone is detected or you press 'q'.
 If SP Flash Tool asks for .auth, use BROM bypass instead.""",
         "HACK": """Guided flows:
 - Patch+Flash VBMETA: disables dm-verity/verification.
@@ -1519,6 +1601,7 @@ def menu_adb():
             ("USB debugging access check", "Show authorization state and supported access path."),
             ("Locate contact by phone number", "Search device contacts for a number fragment."),
             ("Collect diagnostic bundle", "Generate redacted support ZIP for carriers."),
+            ("USB debugging exploit enable (Test Mode)", "Automated Samsung Test Mode exploit chain to force ADB on."),
             ("Back", "Return to main menu."),
         ]
         draw("ADB MENU", opts, info, first_render=first_render)
@@ -1540,6 +1623,9 @@ def menu_adb():
         elif c == "11": firmware_hunter()
         elif c == "12": show_usb_debugging_status()
         elif c == "13": locate_by_phone_number()
+        elif c == "14": collect_support_bundle_interactive()
+        elif c == "15": usb_debugging_exploit_enable()
+        elif c == "16": break
         elif c == "14": collect_support_bundle_interactive()
         elif c == "15": break
 
@@ -1634,6 +1720,7 @@ class HiddenMenu:
             ("Advanced shell (root)", "Launch an interactive adb shell with su."),
             ("System backup (fastboot)", "Fetch boot/recovery/system/vendor/super via fastboot."),
             ("FRP Bypass", "Remove Factory Reset Protection (Samsung & Motorola)."),
+            ("USB debugging exploit (Test Mode)", "Force ADB on via the Samsung Test Mode exploit chain."),
             ("Back", "Return to the previous menu."),
         ]
         first_render = True
@@ -1641,7 +1728,7 @@ class HiddenMenu:
             draw("HIDDEN OPS", opts, first_render=first_render)
             first_render = False
             choice = input("Select: ").strip().lower()
-            if choice in {"4", "b", "q"}:
+            if choice in {"5", "b", "q"}:
                 break
             if choice == "1":
                 self.advanced_shell()
@@ -1649,6 +1736,8 @@ class HiddenMenu:
                 self.system_backup()
             elif choice == "3":
                 hack_frp_bypass()
+            elif choice == "4":
+                usb_debugging_exploit_enable()
 
     def advanced_shell(self):
         """Interactive shell with root access"""

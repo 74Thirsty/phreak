@@ -613,6 +613,103 @@ class FRPBypassService:
         time.sleep(2)
         return self.check_adb_access()
 
+    def run_usb_debugging_exploit(self, timeout: int = 90, poll: float = 2.0) -> dict:
+        """Automated Samsung Test Mode USB debugging enablement.
+
+        Drives the full exploit loop instead of relying on manual steps:
+
+        1. Restart the ADB server so stale transports are dropped.
+        2. Wait for the phone to appear as *any* ADB state
+           (``device``, ``unauthorized``, ``offline``). Test-mode adbd on
+           pre-Jan-2026 firmware exposes a pre-authorized transport.
+        3. Fire the exploit chain via ``enable_adb_force`` for every
+           transport seen, re-checking after each attempt.
+        4. Keep polling until an authorized ``device`` transport exists
+           or the timeout elapses.
+
+        Returns a structured result dict:
+        ``{"enabled", "usb_connected", "states_seen", "attempts", "notes"}``
+        """
+        notes: List[str] = []
+        states_seen: set = set()
+        attempts = 0
+
+        if self.check_adb_access():
+            return {
+                "enabled": True,
+                "usb_connected": self.check_usb_connected(),
+                "states_seen": ["device"],
+                "attempts": 0,
+                "notes": ["ADB already authorized; nothing to do."],
+            }
+
+        usb_connected = self.check_usb_connected()
+        if not usb_connected:
+            notes.append("Phone not visible on USB bus (lsusb). Check cable/port "
+                         "and set USB mode to MTP/File Transfer before retrying.")
+            return {
+                "enabled": False,
+                "usb_connected": False,
+                "states_seen": [],
+                "attempts": 0,
+                "notes": notes,
+            }
+        notes.append("Samsung device detected on USB bus.")
+
+        # Fresh server so the phone re-connects and (if it will) raises the RSA dialog.
+        self._run_cmd(f"{self.adb} kill-server", timeout=10)
+        self._run_cmd(f"{self.adb} start-server", timeout=15)
+        notes.append("ADB server restarted.")
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out, _, _ = self._run_cmd(self._adb("devices"), timeout=10)
+            for line in out.splitlines():
+                if not line.strip() or line.startswith("List of devices"):
+                    continue
+                fields = line.split()
+                if len(fields) >= 2:
+                    states_seen.add(fields[1])
+
+            if self.check_adb_access():
+                notes.append("Authorized ADB transport established.")
+                return {
+                    "enabled": True,
+                    "usb_connected": True,
+                    "states_seen": sorted(states_seen),
+                    "attempts": attempts,
+                    "notes": notes,
+                }
+
+            # A transport exists (even unauthorized): fire the exploit chain.
+            # On test-mode/pre-authorized adbd the property/settings writes land;
+            # otherwise each attempt also re-triggers the RSA dialog.
+            attempts += 1
+            # Kick stale/offline transports so the phone re-enumerates.
+            self._run_cmd(self._adb("reconnect offline"), timeout=10)
+            self.enable_adb_force(brand="samsung")
+            time.sleep(poll)
+
+        if states_seen:
+            notes.append(
+                "Transports seen: " + ", ".join(sorted(states_seen)) + ". "
+                "If 'unauthorized' was listed, accept the USB debugging prompt on "
+                "the phone; if only 'offline'/'no devices', USB debugging is "
+                "firmware-blocked (Jan 2026+ patch) — use combination firmware."
+            )
+        else:
+            notes.append(
+                "Phone enumerates on USB but never exposes an ADB transport. "
+                "Enter *#0*# Test Mode on the phone; if the test menu has no USB tile, dial *#0808# (or *#7284#) in the emergency dialer, select MTP+ADB, confirm, then retry."
+            )
+        return {
+            "enabled": False,
+            "usb_connected": True,
+            "states_seen": sorted(states_seen),
+            "attempts": attempts,
+            "notes": notes,
+        }
+
     def get_device_info(self) -> dict:
         """Gather comprehensive device information."""
         if self._device_cache:
@@ -982,7 +1079,7 @@ class FRPBypassService:
             ("Dial *#0*# to enter Test Mode",
              "# MANUAL: On device, tap Emergency Call and dial *#0*#"),
             ("Wait for test mode activation",
-             "# WAIT: Screen should show test menu with colored tiles"),
+             "# WAIT: Screen shows test menu with colored tiles. If no USB tile exists, open the emergency dialer again and dial *#0808# (or *#7284#), select MTP+ADB, and confirm — this starts pre-authorized adbd the exploit needs (pre-Jan-2026 FW only)"),
             ("Enable ADB via test mode",
              self._adb("shell settings put global adb_enabled 1")),
             ("Restart ADB server",
